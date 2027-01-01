@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Mesma cor do fundo do app, para não piscar ao abrir. -->
+    <style name="Theme.BeCash" parent="@android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">@color/window_background</item>
+        <item name="android:colorPrimary">#594779</item>
+        <item name="android:colorAccent">#594779</item>
+    </style>
+    <color name="window_background">#FAF9FC</color>
+</resources>
