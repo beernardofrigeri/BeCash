@@ -22,6 +22,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.List
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -42,6 +43,10 @@ import androidx.compose.ui.unit.sp
 import br.com.becash.data.FinanceSnapshot
 import br.com.becash.domain.Modality
 import br.com.becash.domain.MovementType
+import br.com.becash.domain.PeriodKind
+import br.com.becash.domain.Periods
+import br.com.becash.domain.Reports
+import br.com.becash.domain.Schedules
 import java.math.BigInteger
 import java.time.LocalDate
 import java.time.YearMonth
@@ -58,6 +63,8 @@ internal fun HomeScreen(
     onMovements: () -> Unit,
     onGoals: () -> Unit,
     onSetup: () -> Unit,
+    onCalendar: () -> Unit,
+    onReports: () -> Unit,
 ) {
     val scroll = rememberScrollState()
     LaunchedEffect(Unit) { scrollToTop.collect { scroll.animateScrollTo(0) } }
@@ -81,8 +88,20 @@ internal fun HomeScreen(
                 second = { InfoCard("Reservado", money(balance.reservedCents)) },
             )
         }
-        val month = LocalDate.now().toString().take(7)
-        val totals = remember(snapshot.movements, month) { MonthTotals.of(snapshot, month) }
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(BeCashTokens.spaceSmall)) {
+            FilledTonalButton(onClick = onCalendar, modifier = Modifier.weight(1f)) { Text("Calendário") }
+            FilledTonalButton(onClick = onReports, modifier = Modifier.weight(1f)) { Text("Relatórios") }
+        }
+        DueSoon(snapshot, onCalendar)
+        val today = LocalDate.now()
+        val month = today.toString().take(7)
+        val totals = remember(snapshot.movements, month) {
+            val period = Periods.of(PeriodKind.MONTH, today)
+            val records = snapshot.records
+            val debit = Reports.totals(Reports.filter(records, period, Modality.DEBIT))
+            val credit = Reports.totals(Reports.filter(records, period, Modality.CREDIT))
+            MonthTotals(debit.income, debit.expense, credit.expense)
+        }
         Entrance(2, animateIntro) {
             Column(verticalArrangement = Arrangement.spacedBy(BeCashTokens.spaceMedium)) {
                 SectionHeading("Crédito antecipado", "Separado do dinheiro próprio")
@@ -129,18 +148,32 @@ private class MonthTotals(
     val income: BigInteger,
     val debitExpenses: BigInteger,
     val creditExpenses: BigInteger,
-) {
-    companion object {
-        fun of(snapshot: FinanceSnapshot, month: String): MonthTotals {
-            val monthly = snapshot.movements.filter { it.date.startsWith(month) }
-            fun total(type: MovementType, modality: Modality): BigInteger = monthly.asSequence()
-                .filter { it.type == type.name && it.modality == modality.name }
-                .fold(BigInteger.ZERO) { sum, movement -> sum + BigInteger.valueOf(movement.amountCents) }
-            return MonthTotals(
-                income = total(MovementType.INCOME, Modality.DEBIT),
-                debitExpenses = total(MovementType.EXPENSE, Modality.DEBIT),
-                creditExpenses = total(MovementType.EXPENSE, Modality.CREDIT),
+)
+
+@Composable
+private fun DueSoon(snapshot: FinanceSnapshot, onCalendar: () -> Unit) {
+    val today = LocalDate.now()
+    val due = remember(snapshot, today) {
+        val realized = snapshot.movements.mapTo(mutableSetOf()) { it.id }
+        Schedules.pending(snapshot.domainSchedules, realized, today.minusDays(60), today.plusDays(14))
+            .filter { it.schedule.type == MovementType.EXPENSE }
+    }
+    if (due.isEmpty()) return
+    val overdue = due.count { it.date < today }
+    BeCashCard(onClick = onCalendar, onClickLabel = "Abrir calendário") {
+        Column(Modifier.padding(vertical = BeCashTokens.spaceSmall)) {
+            Text(
+                if (overdue > 0) "Próximos vencimentos · $overdue em atraso" else "Próximos vencimentos",
+                Modifier.padding(horizontal = BeCashTokens.spaceLarge, vertical = 4.dp),
+                style = MaterialTheme.typography.titleSmall,
             )
+            due.take(3).forEach {
+                ValueRow(
+                    "${displayDate(it.date.toString())} · ${it.schedule.title}",
+                    money(it.schedule.amountCents),
+                    if (it.date < today) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
+                )
+            }
         }
     }
 }
@@ -160,7 +193,8 @@ private fun CreditSummary(snapshot: FinanceSnapshot, month: String) {
         InfoCard(
             "Crédito · esperado por Pix",
             money(credit.expectedPixCents),
-            "Mesada: ${money(credit.allowanceCents)} · dívida: ${money(credit.debtCents)}",
+            "Mesada: ${money(credit.allowanceCents)} · dívida anterior: ${money(credit.previousDebtCents)}" +
+                if (credit.debtCents > 0) " · a transportar: ${money(credit.debtCents)}" else "",
         )
     } else {
         Text("Feche os meses anteriores para visualizar o resumo do crédito.")
@@ -180,7 +214,7 @@ private fun BalanceHero(value: String, hasDebit: Boolean, onSetup: () -> Unit) {
             Modifier.fillMaxWidth()
                 .then(
                     if (hasDebit) Modifier
-                    else Modifier.clickable(onClickLabel = "Abrir Mais", role = Role.Button, onClick = onSetup),
+                    else Modifier.clickable(onClickLabel = "Abrir configurações financeiras", role = Role.Button, onClick = onSetup),
                 )
                 .background(
                     Brush.linearGradient(
@@ -226,7 +260,7 @@ private fun BalanceHero(value: String, hasDebit: Boolean, onSetup: () -> Unit) {
                 AnimatedValue(value, style = MaterialTheme.typography.headlineMedium, color = Color.White)
                 Text(
                     if (hasDebit) "Dinheiro próprio disponível após as reservas."
-                    else "Toque para informar o saldo inicial em Mais.",
+                    else "Toque para informar o saldo inicial em Configurações financeiras.",
                     style = MaterialTheme.typography.bodySmall,
                     color = Color.White.copy(alpha = 0.86f),
                 )

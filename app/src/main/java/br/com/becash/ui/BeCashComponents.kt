@@ -20,6 +20,11 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.width
+import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import br.com.becash.domain.Categories
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -138,6 +143,24 @@ internal fun PageHeader(section: Section) {
     }
 }
 
+/** Cabeçalho das telas internas, com volta para a tela de origem. */
+@Composable
+internal fun SubPageHeader(backLabel: String, onBack: () -> Unit, title: String, summary: String? = null) {
+    Column(Modifier.fillMaxWidth()) {
+        TextButton(onClick = onBack, contentPadding = PaddingValues(horizontal = 8.dp)) {
+            Icon(Icons.AutoMirrored.Outlined.ArrowBack, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(6.dp))
+            Text(backLabel)
+        }
+        PageTitle(title, summary)
+    }
+}
+
+@Composable
+internal fun BodyNote(text: String, color: Color = MaterialTheme.colorScheme.onSurfaceVariant) {
+    Text(text, style = MaterialTheme.typography.bodySmall, color = color)
+}
+
 @Composable
 internal fun PageTitle(title: String, summary: String? = null) {
     Column(Modifier.fillMaxWidth()) {
@@ -215,7 +238,8 @@ internal fun MovementSummary(
 ) {
     val income = item.type == MovementType.INCOME.name
     val incomeColor = incomeColor()
-    val modality = if (item.modality == Modality.DEBIT.name) "Débito" else "Crédito"
+    val modalityName = if (item.modality == Modality.DEBIT.name) "Débito" else "Crédito"
+    val modality = if (item.category.isEmpty()) modalityName else "$modalityName · ${Categories.label(item.category)}"
     BeCashCard(modifier, onClick, onClickLabel = if (expanded) "Ocultar ações" else "Mostrar ações") {
         Column(Modifier.padding(BeCashTokens.spaceMedium)) {
             Row(
@@ -386,18 +410,31 @@ private fun IconBadge(icon: ImageVector) {
 
 @Composable
 internal fun ValueRow(label: String, value: String, valueColor: Color = MaterialTheme.colorScheme.onSurface) {
-    Row(
-        Modifier.fillMaxWidth().heightIn(min = 36.dp).padding(horizontal = BeCashTokens.spaceLarge, vertical = 4.dp),
-        horizontalArrangement = Arrangement.spacedBy(BeCashTokens.spaceMedium),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
+    val modifier = Modifier.fillMaxWidth().heightIn(min = 36.dp).padding(horizontal = BeCashTokens.spaceLarge, vertical = 4.dp)
+    val labelText = @Composable { textModifier: Modifier ->
         Text(
             label,
-            Modifier.weight(1f),
+            textModifier,
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
-        Text(value, style = MaterialTheme.typography.titleSmall, color = valueColor)
+    }
+    val valueText = @Composable { Text(value, style = MaterialTheme.typography.titleSmall, color = valueColor) }
+    // Valores longos (antes → depois) vão para a linha de baixo para não espremer o rótulo.
+    if (value.length > 20) {
+        Column(modifier) {
+            labelText(Modifier)
+            valueText()
+        }
+    } else {
+        Row(
+            modifier,
+            horizontalArrangement = Arrangement.spacedBy(BeCashTokens.spaceMedium),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            labelText(Modifier.weight(1f))
+            valueText()
+        }
     }
 }
 

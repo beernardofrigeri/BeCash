@@ -1,12 +1,19 @@
 package br.com.becash.data
 
 import androidx.room.withTransaction
+import br.com.becash.domain.BankSource
+import br.com.becash.domain.Categories
 import br.com.becash.domain.DebitCalculator
 import br.com.becash.domain.CreditMonth
+import br.com.becash.domain.Frequency
 import br.com.becash.domain.Modality
 import br.com.becash.domain.Movement
 import br.com.becash.domain.MovementType
+import br.com.becash.domain.Record
 import br.com.becash.domain.Reservations
+import br.com.becash.domain.Schedule
+import br.com.becash.domain.ScheduleKind
+import br.com.becash.domain.Statement
 import java.time.LocalDate
 import java.time.YearMonth
 import java.util.UUID
@@ -19,7 +26,15 @@ data class FinanceSnapshot(
     val creditEntries: List<CreditEntryEntity> = emptyList(),
     val creditClosings: List<CreditClosingEntity> = emptyList(),
     val initialSetup: InitialSetupEntity? = null,
+    val schedules: List<ScheduleEntity> = emptyList(),
+    val corrections: List<CorrectionEntity> = emptyList(),
+    val bankTransactions: List<BankTransactionEntity> = emptyList(),
+    val importBatches: List<ImportBatchEntity> = emptyList(),
 ) {
+    val records: List<Record> get() = movements.map { it.toRecord() }
+
+    val domainSchedules: List<Schedule> get() = schedules.map { it.toSchedule() }
+
     fun reservedFor(goalId: String): Long = changes.asSequence()
         .filter { it.goalId == goalId }
         .fold(0L) { total, change -> Math.addExact(total, change.amountCents) }
@@ -58,12 +73,34 @@ data class FinanceSnapshot(
         val expense = movements.asSequence()
             .filter { it.modality == Modality.CREDIT.name && it.date.startsWith(monthText) }
             .fold(0L) { total, movement -> Math.addExact(total, movement.amountCents) }
+        // Correções de valor inicial somam-se ao lançamento original, que é preservado.
+        fun effective(kind: String): Long = Math.addExact(sum(kind), sum("CORRECTION_$kind"))
         return CreditMonth(
-            month, sum("ALLOWANCE"), sum("ADJUSTMENT"), sum("EXTRA"), expense,
-            Math.addExact(previousDebt, sum("DEBT")),
+            month, effective("ALLOWANCE"), sum("ADJUSTMENT"), effective("EXTRA"), expense,
+            Math.addExact(previousDebt, effective("DEBT")),
         )
     }
 }
+
+fun MovementEntity.toRecord() = Record(
+    id, LocalDate.parse(date), MovementType.valueOf(type), Modality.valueOf(modality),
+    amountCents, description, category,
+)
+
+fun ScheduleEntity.toSchedule() = Schedule(
+    id, title, MovementType.valueOf(type), Modality.valueOf(modality), amountCents, category,
+    ScheduleKind.valueOf(kind), LocalDate.parse(startDate), Frequency.valueOf(frequency),
+    endDate?.let(LocalDate::parse),
+)
+
+data class ImportSummary(val source: BankSource, val total: Int, val added: Int, val duplicates: Int)
+
+private data class Planning(
+    val schedules: List<ScheduleEntity>,
+    val corrections: List<CorrectionEntity>,
+    val bankTransactions: List<BankTransactionEntity>,
+    val importBatches: List<ImportBatchEntity>,
+)
 
 class FinanceRepository(private val db: FinanceDatabase) {
     private val dao = db.financeDao()
@@ -77,21 +114,37 @@ class FinanceRepository(private val db: FinanceDatabase) {
     ) { movements, goals, changes, entries, closings ->
         FinanceSnapshot(movements, goals, changes, entries, closings)
     }
-    val snapshot = combine(financialData, dao.observeInitialSetup()) { data, setup ->
-        data.copy(initialSetup = setup)
+    private val planning = combine(
+        dao.observeSchedules(),
+        dao.observeCorrections(),
+        dao.observeBankTransactions(),
+        dao.observeImportBatches(),
+        ::Planning,
+    )
+    val snapshot = combine(financialData, dao.observeInitialSetup(), planning) { data, setup, plans ->
+        data.copy(
+            initialSetup = setup,
+            schedules = plans.schedules,
+            corrections = plans.corrections,
+            bankTransactions = plans.bankTransactions,
+            importBatches = plans.importBatches,
+        )
     }
+
+    val rates = dao.observeRates()
 
     suspend fun configureInitialDebit(amountCents: Long, date: LocalDate) {
         require(amountCents >= 0) { "O saldo inicial não pode ser negativo." }
         validateDate(date.toString())
         db.withTransaction {
             require(dao.initialSetup() == null) { "O saldo inicial já foi configurado." }
-            val setup = InitialSetupEntity(1, UUID.randomUUID().toString(), date.toString())
+            var setup = InitialSetupEntity(1, UUID.randomUUID().toString(), date.toString())
             if (amountCents > 0) {
                 val movement = MovementEntity(
                     UUID.randomUUID().toString(), MovementType.INCOME.name, Modality.DEBIT.name,
                     amountCents, "Saldo inicial", date.toString(), "",
                 )
+                setup = setup.copy(movementId = movement.id)
                 val current = readSnapshot()
                 FinanceBackup.validate(current.copy(movements = current.movements + movement, initialSetup = setup))
                 dao.insertMovement(movement)
@@ -100,12 +153,141 @@ class FinanceRepository(private val db: FinanceDatabase) {
         }
     }
 
+    /** Aplica uma correção já pré-visualizada, recusando se o valor mudou desde a prévia. */
+    suspend fun applyCorrection(request: CorrectionRequest, expectedPreviousCents: Long) {
+        db.withTransaction {
+            val now = System.currentTimeMillis()
+            val plan = InitialValues.plan(readSnapshot(), request, { UUID.randomUUID().toString() }, now)
+            require(plan.previousCents == expectedPreviousCents) {
+                "O valor mudou desde a prévia. Revise antes de confirmar."
+            }
+            plan.movement?.let { dao.insertMovement(it) }
+            plan.creditEntry?.let { dao.insertCreditEntry(it) }
+            plan.closings.forEach { check(dao.updateCreditClosing(it) == 1) }
+            plan.change?.let { dao.insertReservationChange(it) }
+            plan.goal?.let { check(dao.updateGoalEntity(it) == 1) }
+            dao.insertCorrection(InitialValues.record(plan, UUID.randomUUID().toString(), now))
+        }
+    }
+
+    suspend fun saveSchedule(schedule: ScheduleEntity) {
+        validateDate(schedule.startDate)
+        schedule.endDate?.let(::validateDate)
+        schedule.toSchedule()
+        require(schedule.category != Categories.ADJUSTMENT)
+        dao.saveSchedule(schedule)
+    }
+
+    /** Remove apenas a previsão; movimentações já confirmadas continuam no histórico. */
+    suspend fun deleteSchedule(id: String) {
+        check(dao.deleteSchedule(id) == 1) { "Previsão não encontrada." }
+    }
+
+    /** Confirma uma ocorrência prevista como movimentação real, no máximo uma vez. */
+    suspend fun realizeOccurrence(movement: MovementEntity) {
+        db.withTransaction {
+            require(dao.movement(movement.id) == null) { "Esta ocorrência já foi registrada." }
+            saveMovement(movement)
+        }
+    }
+
+    suspend fun registerStatement(statement: Statement, fileName: String): ImportSummary = db.withTransaction {
+        val known = dao.bankTransactions().mapTo(mutableSetOf()) { it.externalId }
+        val fresh = statement.lines.filterNot { it.externalId in known }
+        val now = System.currentTimeMillis()
+        val batch = ImportBatchEntity(
+            UUID.randomUUID().toString(), now, fileName.take(120), statement.source.name,
+            statement.lines.size, fresh.size, statement.lines.size - fresh.size,
+        )
+        dao.insertImportBatch(batch)
+        // Inserido do mais antigo para o mais novo para a ordem por rowid ser natural.
+        fresh.sortedBy { it.date }.forEach {
+            dao.insertBankTransaction(
+                BankTransactionEntity(
+                    it.externalId, statement.source.name, it.date.toString(), it.signedCents,
+                    it.description, "PENDING", null, now, batch.id,
+                ),
+            )
+        }
+        ImportSummary(statement.source, batch.total, batch.added, batch.duplicates)
+    }
+
+    /** Cria uma movimentação a partir de um item do extrato. Nada é enviado ao banco. */
+    suspend fun importBankTransaction(externalId: String, modality: Modality, category: String, description: String) {
+        db.withTransaction {
+            val transaction = reviewable(externalId)
+            val movement = MovementEntity(
+                UUID.randomUUID().toString(),
+                if (transaction.signedCents < 0) MovementType.EXPENSE.name else MovementType.INCOME.name,
+                modality.name,
+                Math.absExact(transaction.signedCents),
+                description.trim().ifEmpty { transaction.description },
+                transaction.date,
+                "Importado · ${BankSource.valueOf(transaction.source).label}",
+                category,
+            )
+            saveMovement(movement)
+            check(dao.updateBankTransaction(transaction.copy(status = "IMPORTED", movementId = movement.id)) == 1)
+        }
+    }
+
+    /** Vincula o item a um registro manual já existente, sem criar nem alterar lançamentos. */
+    suspend fun linkBankTransaction(externalId: String, movementId: String) {
+        db.withTransaction {
+            val transaction = reviewable(externalId)
+            val movement = dao.movement(movementId) ?: error("Movimentação não encontrada.")
+            require(
+                movement.amountCents == Math.absExact(transaction.signedCents) &&
+                    (movement.type == MovementType.EXPENSE.name) == (transaction.signedCents < 0),
+            ) { "A movimentação não corresponde ao item do extrato." }
+            require(dao.bankTransactions().none { it.movementId == movementId }) {
+                "Essa movimentação já está vinculada a outro item."
+            }
+            check(dao.updateBankTransaction(transaction.copy(status = "LINKED", movementId = movementId)) == 1)
+        }
+    }
+
+    suspend fun ignoreBankTransaction(externalId: String) {
+        db.withTransaction {
+            check(dao.updateBankTransaction(reviewable(externalId).copy(status = "IGNORED")) == 1)
+        }
+    }
+
+    /** Volta para revisão um item ignorado ou apenas vinculado. */
+    suspend fun reopenBankTransaction(externalId: String) {
+        db.withTransaction {
+            val transaction = dao.bankTransaction(externalId) ?: error("Item não encontrado.")
+            require(transaction.status == "IGNORED" || transaction.status == "LINKED") {
+                "Para desfazer uma importação, exclua a movimentação criada."
+            }
+            check(dao.updateBankTransaction(transaction.copy(status = "PENDING", movementId = null)) == 1)
+        }
+    }
+
+    /** Descarta itens pendentes e ignorados. Movimentações e itens incorporados permanecem. */
+    suspend fun discardUnusedBankTransactions() {
+        dao.deleteUnusedBankTransactions()
+    }
+
+    suspend fun saveRates(rates: List<RateEntity>) {
+        dao.saveRates(rates)
+    }
+
+    private suspend fun reviewable(externalId: String): BankTransactionEntity {
+        val transaction = dao.bankTransaction(externalId) ?: error("Item não encontrado.")
+        require(transaction.status == "PENDING" || transaction.status == "IGNORED") { "Este item já foi revisado." }
+        return transaction
+    }
+
     suspend fun saveMovement(movement: MovementEntity) {
         Movement(MovementType.valueOf(movement.type), Modality.valueOf(movement.modality), movement.amountCents)
         require(movement.description.isNotBlank()) { "Informe uma descrição." }
         validateDate(movement.date)
         db.withTransaction {
             val existing = dao.movement(movement.id)
+            require(existing?.category != Categories.ADJUSTMENT && movement.category != Categories.ADJUSTMENT) {
+                "Ajustes de saldo inicial são gerenciados em Configurações financeiras."
+            }
             val closings = dao.creditClosings()
             if (existing?.modality == Modality.CREDIT.name) requireOpenCreditMonth(existing.date.take(7), closings)
             if (movement.modality == Modality.CREDIT.name) requireOpenCreditMonth(movement.date.take(7), closings)
@@ -117,7 +299,7 @@ class FinanceRepository(private val db: FinanceDatabase) {
             } else {
                 check(dao.updateMovement(
                     movement.id, movement.type, movement.modality, movement.amountCents,
-                    movement.description, movement.date, movement.note,
+                    movement.description, movement.date, movement.note, movement.category,
                 ) == 1)
             }
         }
@@ -126,12 +308,18 @@ class FinanceRepository(private val db: FinanceDatabase) {
     suspend fun deleteMovement(id: String) {
         db.withTransaction {
             val existing = dao.movement(id) ?: error("Movimentação não encontrada.")
+            require(existing.category != Categories.ADJUSTMENT) {
+                "Ajustes de saldo inicial são gerenciados em Configurações financeiras."
+            }
             if (existing.modality == Modality.CREDIT.name) {
                 requireOpenCreditMonth(existing.date.take(7), dao.creditClosings())
             }
             val updated = dao.movements().filterNot { it.id == id }
             validateMovementTotals(updated)
             FinanceBackup.validate(FinanceSnapshot(updated, dao.goals(), dao.reservationChanges(), dao.creditEntries(), dao.creditClosings()))
+            // O item do extrato fica ignorado (e pode ser revisado de novo), nunca duplicado.
+            dao.bankTransactions().filter { it.movementId == id }
+                .forEach { dao.updateBankTransaction(it.copy(status = "IGNORED", movementId = null)) }
             check(dao.deleteMovement(id) == 1)
         }
     }
@@ -284,13 +472,27 @@ class FinanceRepository(private val db: FinanceDatabase) {
                     "O backup alteraria o histórico de fechamentos."
                 }
             }
+            // Backups antigos não têm categoria; isso não é uma divergência.
+            val currentById = current.movements.associateBy { it.id }
+            val incomingMovements = imported.movements.map { item ->
+                val old = currentById[item.id]
+                if (old != null && item.category.isEmpty() && old.copy(category = "") == item) old else item
+            }
+            val bankIds = current.bankTransactions.mapTo(mutableSetOf()) { it.externalId }
+            val batchIds = current.importBatches.mapTo(mutableSetOf()) { it.id }
+            val newBank = imported.bankTransactions.filter { it.externalId !in bankIds }
+            val newBatches = imported.importBatches.filter { it.id !in batchIds }
             val merged = FinanceSnapshot(
-                merge(current.movements, imported.movements) { it.id },
+                merge(current.movements, incomingMovements) { it.id },
                 merge(current.goals, imported.goals) { it.id },
                 merge(current.changes, imported.changes) { it.id },
                 merge(current.creditEntries, imported.creditEntries) { it.id },
                 merge(current.creditClosings, imported.creditClosings) { it.month },
                 mergeInitialSetup(current.initialSetup, imported.initialSetup),
+                merge(current.schedules, imported.schedules) { it.id },
+                merge(current.corrections, imported.corrections) { it.id },
+                current.bankTransactions + newBank,
+                current.importBatches + newBatches,
             )
             FinanceBackup.validate(merged)
             val movementIds = current.movements.mapTo(mutableSetOf()) { it.id }
@@ -304,22 +506,38 @@ class FinanceRepository(private val db: FinanceDatabase) {
             imported.changes.filter { it.id !in changeIds }.forEach { dao.insertReservationChange(it) }
             imported.creditEntries.filter { it.id !in entryIds }.forEach { dao.insertCreditEntry(it) }
             imported.creditClosings.filter { it.month !in closingMonths }.forEach { dao.insertCreditClosing(it) }
-            if (current.initialSetup == null && imported.initialSetup != null) {
-                dao.insertInitialSetup(imported.initialSetup)
+            val scheduleIds = current.schedules.mapTo(mutableSetOf()) { it.id }
+            val correctionIds = current.corrections.mapTo(mutableSetOf()) { it.id }
+            imported.schedules.filter { it.id !in scheduleIds }.forEach { dao.saveSchedule(it) }
+            imported.corrections.asReversed().filter { it.id !in correctionIds }.forEach { dao.insertCorrection(it) }
+            newBank.asReversed().forEach { dao.insertBankTransaction(it) }
+            newBatches.asReversed().forEach { dao.insertImportBatch(it) }
+            val setup = merged.initialSetup
+            if (setup != null) {
+                // Backups antigos não guardam o vínculo com o lançamento inicial.
+                val linked = if (setup.movementId != null) setup else setup.copy(
+                    movementId = merged.movements.lastOrNull {
+                        it.type == MovementType.INCOME.name && it.modality == Modality.DEBIT.name &&
+                            it.description == "Saldo inicial" && it.date == setup.configuredDate
+                    }?.id,
+                )
+                if (current.initialSetup == null) dao.insertInitialSetup(linked)
+                else if (linked != current.initialSetup) dao.updateInitialSetup(linked)
             }
         }
     }
 
     private suspend fun readSnapshot() = FinanceSnapshot(
         dao.movements(), dao.goals(), dao.reservationChanges(), dao.creditEntries(), dao.creditClosings(),
-        dao.initialSetup(),
+        dao.initialSetup(), dao.schedules(), dao.corrections(), dao.bankTransactions(), dao.importBatches(),
     )
 
     private fun mergeInitialSetup(existing: InitialSetupEntity?, incoming: InitialSetupEntity?): InitialSetupEntity? {
-        require(existing == null || incoming == null || existing == incoming) {
+        require(existing == null || incoming == null || existing.copy(movementId = null) == incoming.copy(movementId = null)) {
             "O backup contém uma configuração inicial diferente da atual."
         }
-        return existing ?: incoming
+        if (existing == null) return incoming
+        return if (existing.movementId != null) existing else existing.copy(movementId = incoming?.movementId)
     }
 
     private fun validateDate(date: String) {

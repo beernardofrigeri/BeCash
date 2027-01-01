@@ -49,6 +49,7 @@ import androidx.compose.ui.unit.dp
 import br.com.becash.data.FinanceRepository
 import br.com.becash.data.FinanceSnapshot
 import br.com.becash.data.MovementEntity
+import br.com.becash.domain.Categories
 import br.com.becash.domain.Modality
 import br.com.becash.domain.MovementType
 import java.time.LocalDate
@@ -74,6 +75,7 @@ internal fun MovementsScreen(
     var toDate by rememberSaveable { mutableStateOf("") }
     var type by rememberSaveable { mutableStateOf<String?>(null) }
     var modality by rememberSaveable { mutableStateOf<String?>(null) }
+    var category by rememberSaveable { mutableStateOf<String?>(null) }
     var periodExpanded by rememberSaveable { mutableStateOf(false) }
     var expandedId by rememberSaveable { mutableStateOf<String?>(null) }
     var editorOpen by remember { mutableStateOf(false) }
@@ -90,12 +92,12 @@ internal fun MovementsScreen(
         }
     }
     val validPeriod = fromDate.isBlank() || toDate.isBlank() || fromDate <= toDate
-    val groups = remember(snapshot.movements, search, fromDate, toDate, type, modality) {
+    val groups = remember(snapshot.movements, search, fromDate, toDate, type, modality, category) {
         snapshot.movements.filter {
             (it.description.contains(search, ignoreCase = true) || it.note.contains(search, ignoreCase = true)) &&
                 validPeriod && (fromDate.isBlank() || it.date >= fromDate) &&
                 (toDate.isBlank() || it.date <= toDate) && (type == null || it.type == type) &&
-                (modality == null || it.modality == modality)
+                (modality == null || it.modality == modality) && (category == null || it.category == category)
         }.groupBy { it.date }.toSortedMap(compareByDescending { it }).toList()
     }
 
@@ -145,6 +147,7 @@ internal fun MovementsScreen(
                     FilterChip(selected = modality == Modality.DEBIT.name, onClick = { modality = Modality.DEBIT.name }, label = { Text("Débito") })
                     FilterChip(selected = modality == Modality.CREDIT.name, onClick = { modality = Modality.CREDIT.name }, label = { Text("Crédito") })
                 }
+                CategoryFilter(category) { category = it }
                 TextButton(onClick = { periodExpanded = !periodExpanded }) {
                     Icon(Icons.Outlined.DateRange, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
@@ -206,10 +209,14 @@ internal fun MovementsScreen(
                         expandedId = if (expandedId == item.id) null else item.id
                     },
                 ) {
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                        TextButton(onClick = { editing = item; editorOpen = true }, enabled = !busy) { Text("Editar") }
-                        TextButton(onClick = { deleting = item }, enabled = !busy) {
-                            Text("Excluir", color = MaterialTheme.colorScheme.error)
+                    if (item.category == Categories.ADJUSTMENT) {
+                        BodyNote("Correção de valor inicial. Gerencie em Mais · Configurações financeiras.")
+                    } else {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                            TextButton(onClick = { editing = item; editorOpen = true }, enabled = !busy) { Text("Editar") }
+                            TextButton(onClick = { deleting = item }, enabled = !busy) {
+                                Text("Excluir", color = MaterialTheme.colorScheme.error)
+                            }
                         }
                     }
                 }
@@ -261,24 +268,31 @@ private fun movementDateHeading(value: String): String {
     }
 }
 
+/** [draft] pré-preenche um registro novo (calendário e previsões). */
 @Composable
-private fun MovementSheet(
+internal fun MovementSheet(
     item: MovementEntity?,
     busy: Boolean,
     onDismiss: () -> Unit,
     onSave: (MovementEntity, close: () -> Unit) -> Unit,
+    draft: MovementEntity? = null,
+    title: String = if (item == null) "Nova movimentação" else "Editar movimentação",
 ) {
+    val initial = item ?: draft
     // O mesmo id em toda a vida do formulário impede lançamentos duplicados.
-    val id = rememberSaveable { item?.id ?: UUID.randomUUID().toString() }
-    var description by rememberSaveable { mutableStateOf(item?.description ?: "") }
-    var amount by rememberSaveable { mutableStateOf(item?.let { decimalText(it.amountCents) } ?: "") }
-    var date by rememberSaveable { mutableStateOf(item?.date ?: LocalDate.now().toString()) }
-    var note by rememberSaveable { mutableStateOf(item?.note ?: "") }
-    var type by rememberSaveable { mutableStateOf(item?.type ?: MovementType.EXPENSE.name) }
-    var modality by rememberSaveable { mutableStateOf(item?.modality ?: Modality.DEBIT.name) }
+    val id = rememberSaveable { initial?.id?.ifEmpty { null } ?: UUID.randomUUID().toString() }
+    var description by rememberSaveable { mutableStateOf(initial?.description ?: "") }
+    var amount by rememberSaveable {
+        mutableStateOf(initial?.takeIf { it.amountCents > 0 }?.let { decimalText(it.amountCents) } ?: "")
+    }
+    var date by rememberSaveable { mutableStateOf(initial?.date ?: LocalDate.now().toString()) }
+    var note by rememberSaveable { mutableStateOf(initial?.note ?: "") }
+    var type by rememberSaveable { mutableStateOf(initial?.type ?: MovementType.EXPENSE.name) }
+    var modality by rememberSaveable { mutableStateOf(initial?.modality ?: Modality.DEBIT.name) }
+    var category by rememberSaveable { mutableStateOf(initial?.category ?: "") }
     var error by remember { mutableStateOf<String?>(null) }
     FormSheet(
-        title = if (item == null) "Nova movimentação" else "Editar movimentação",
+        title = title,
         confirmLabel = "Salvar",
         busy = busy,
         onDismiss = onDismiss,
@@ -289,7 +303,7 @@ private fun MovementSheet(
                 require(cents > 0) { "O valor deve ser positivo." }
                 LocalDate.parse(date)
                 error = null
-                onSave(MovementEntity(id, type, modality, cents, description.trim(), date, note.trim()), close)
+                onSave(MovementEntity(id, type, modality, cents, description.trim(), date, note.trim(), category), close)
             } catch (e: Exception) {
                 error = e.message ?: "Confira os dados informados."
             }
@@ -320,6 +334,7 @@ private fun MovementSheet(
             keyboardOptions = sentenceKeyboard(),
             singleLine = true,
         )
+        CategoryField(category) { category = it }
         DateField("Data", date, { date = it })
         OutlinedTextField(
             note, { note = it },

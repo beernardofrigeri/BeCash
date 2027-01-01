@@ -15,7 +15,15 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExposedDropdownMenuAnchorType
+import androidx.compose.material3.ExposedDropdownMenuBox
+import androidx.compose.material3.ExposedDropdownMenuDefaults
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
+import br.com.becash.domain.Categories
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
@@ -188,6 +196,74 @@ internal fun DateField(
 }
 
 private const val MILLIS_PER_DAY = 86_400_000L
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun <T> DropdownField(
+    label: String,
+    options: List<Pair<T, String>>,
+    selected: T,
+    onSelect: (T) -> Unit,
+) {
+    var expanded by remember { mutableStateOf(false) }
+    ExposedDropdownMenuBox(expanded = expanded, onExpandedChange = { expanded = it }) {
+        OutlinedTextField(
+            value = options.firstOrNull { it.first == selected }?.second.orEmpty(),
+            onValueChange = {},
+            readOnly = true,
+            label = { Text(label) },
+            trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded) },
+            modifier = Modifier.fillMaxWidth().menuAnchor(ExposedDropdownMenuAnchorType.PrimaryNotEditable),
+            singleLine = true,
+        )
+        ExposedDropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+            options.forEach { (value, text) ->
+                DropdownMenuItem(
+                    text = { Text(text) },
+                    onClick = {
+                        onSelect(value)
+                        expanded = false
+                    },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+internal fun CategoryField(selected: String, onSelect: (String) -> Unit) {
+    val options = remember {
+        listOf("" to Categories.label("")) + Categories.selectable.map { it to Categories.label(it) }
+    }
+    DropdownField("Categoria", options, selected, onSelect)
+}
+
+/** Filtro de categoria; nulo significa todas. */
+@Composable
+internal fun CategoryFilter(selected: String?, onSelect: (String?) -> Unit) {
+    val options = remember {
+        listOf<Pair<String?, String>>(null to "Todas as categorias", "" to Categories.label("")) +
+            Categories.selectable.map { it to Categories.label(it) }
+    }
+    DropdownField("Categoria", options, selected, onSelect)
+}
+
+@Composable
+internal fun AmountField(
+    value: String,
+    onValueChange: (String) -> Unit,
+    label: String = "Valor em reais",
+    imeAction: ImeAction = ImeAction.Next,
+) {
+    OutlinedTextField(
+        value, onValueChange,
+        label = { Text(label) },
+        prefix = { Text("R$ ") },
+        modifier = Modifier.fillMaxWidth(),
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal, imeAction = imeAction),
+        singleLine = true,
+    )
+}
 
 @Composable
 internal fun MonthSelector(month: YearMonth, onChange: (YearMonth) -> Unit) {

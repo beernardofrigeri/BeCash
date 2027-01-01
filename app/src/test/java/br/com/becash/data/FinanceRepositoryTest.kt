@@ -274,12 +274,47 @@ class FinanceRepositoryTest {
             old.close()
         }
         val migrated = Room.databaseBuilder(context, FinanceDatabase::class.java, name)
-            .addMigrations(FinanceDatabase.MIGRATION_1_2, FinanceDatabase.MIGRATION_2_3).build()
+            .addMigrations(FinanceDatabase.MIGRATION_1_2, FinanceDatabase.MIGRATION_2_3, FinanceDatabase.MIGRATION_3_4).build()
         try {
             val snapshot = FinanceRepository(migrated).snapshot.first()
             assertEquals(10_000, snapshot.debitBalance.totalCents)
             assertEquals(2_000, snapshot.debitBalance.reservedCents)
             assertEquals(1, snapshot.goals.size)
+            assertEquals("", snapshot.movements.single().category)
+        } finally {
+            migrated.close()
+            context.deleteDatabase(name)
+        }
+    }
+
+    @Test
+    fun upgradeFromVersion3LinksInitialBalanceSoItCanBeCorrected() = runBlocking {
+        val name = "migration-v3-${UUID.randomUUID()}.db"
+        val old = context.openOrCreateDatabase(name, Context.MODE_PRIVATE, null)
+        try {
+            old.execSQL("CREATE TABLE movements (id TEXT NOT NULL PRIMARY KEY, type TEXT NOT NULL, modality TEXT NOT NULL, amountCents INTEGER NOT NULL, description TEXT NOT NULL, date TEXT NOT NULL, note TEXT NOT NULL)")
+            old.execSQL("CREATE INDEX index_movements_date ON movements (date)")
+            old.execSQL("CREATE TABLE goals (id TEXT NOT NULL PRIMARY KEY, name TEXT NOT NULL, description TEXT NOT NULL, targetCents INTEGER NOT NULL, createdDate TEXT NOT NULL, deadline TEXT, completed INTEGER NOT NULL, archived INTEGER NOT NULL)")
+            old.execSQL("CREATE TABLE reservation_changes (id TEXT NOT NULL PRIMARY KEY, goalId TEXT NOT NULL, amountCents INTEGER NOT NULL, timestamp INTEGER NOT NULL, FOREIGN KEY(goalId) REFERENCES goals(id) ON UPDATE NO ACTION ON DELETE RESTRICT)")
+            old.execSQL("CREATE INDEX index_reservation_changes_goalId ON reservation_changes (goalId)")
+            old.execSQL("CREATE TABLE credit_entries (id TEXT NOT NULL PRIMARY KEY, month TEXT NOT NULL, kind TEXT NOT NULL, amountCents INTEGER NOT NULL, timestamp INTEGER NOT NULL)")
+            old.execSQL("CREATE INDEX index_credit_entries_month ON credit_entries (month)")
+            old.execSQL("CREATE TABLE credit_closings (month TEXT NOT NULL PRIMARY KEY, allowanceCents INTEGER NOT NULL, adjustmentCents INTEGER NOT NULL, extraCents INTEGER NOT NULL, expenseCents INTEGER NOT NULL, previousDebtCents INTEGER NOT NULL, resultCents INTEGER NOT NULL, closedAt INTEGER NOT NULL)")
+            old.execSQL("CREATE TABLE initial_setup (id INTEGER NOT NULL PRIMARY KEY, token TEXT NOT NULL, configuredDate TEXT NOT NULL)")
+            old.execSQL("INSERT INTO movements VALUES ('initial', 'INCOME', 'DEBIT', 10000, 'Saldo inicial', '2026-01-01', '')")
+            old.execSQL("INSERT INTO movements VALUES ('spent', 'EXPENSE', 'DEBIT', 3000, 'Lanche', '2026-01-05', '')")
+            old.execSQL("INSERT INTO initial_setup VALUES (1, 'token', '2026-01-01')")
+            old.version = 3
+        } finally {
+            old.close()
+        }
+        val migrated = Room.databaseBuilder(context, FinanceDatabase::class.java, name)
+            .addMigrations(FinanceDatabase.MIGRATION_3_4).build()
+        try {
+            val repository = FinanceRepository(migrated)
+            val snapshot = repository.snapshot.first()
+            assertEquals("initial", snapshot.initialSetup?.movementId)
+            assertEquals(10_000L, InitialValues.currentValue(snapshot, CorrectionTarget.DEBIT_INITIAL, ""))
         } finally {
             migrated.close()
             context.deleteDatabase(name)

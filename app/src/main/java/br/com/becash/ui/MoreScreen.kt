@@ -24,11 +24,13 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.automirrored.outlined.List
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.Create
 import androidx.compose.material.icons.outlined.DateRange
 import androidx.compose.material.icons.outlined.Info
+import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material.icons.outlined.ShoppingCart
 import androidx.compose.material3.Card
@@ -51,6 +53,11 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.graphics.vector.path
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
@@ -76,11 +83,15 @@ internal fun MoreScreen(
     notify: (String) -> Unit,
     scrollToTop: Flow<Unit>,
     onCredit: () -> Unit,
+    onCalendar: () -> Unit,
+    onReports: () -> Unit,
+    onFinanceSettings: () -> Unit,
+    onBank: () -> Unit,
+    onCurrency: () -> Unit,
     onError: (String) -> Unit,
 ) {
     val context = LocalContext.current
     var pendingImport by rememberSaveable { mutableStateOf<Uri?>(null) }
-    var initialBalanceOpen by remember { mutableStateOf(false) }
     val exportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
         if (uri != null) {
             perform({
@@ -104,16 +115,18 @@ internal fun MoreScreen(
     ) {
         PageHeader(Section.MORE)
         SettingsGroup("Finanças") {
-            SettingsRow(Icons.Outlined.DateRange, "Crédito e fechamentos", "Mesada e fechamentos mensais", onClick = onCredit)
+            SettingsRow(Icons.Outlined.DateRange, "Calendário financeiro", "Vencimentos, previstos e realizados", onClick = onCalendar)
             SettingsDivider()
-            val setup = snapshot.initialSetup
-            if (setup == null) {
-                SettingsRow(Icons.Outlined.Create, "Configurar saldo inicial", "Valor inicial do débito", enabled = !busy) {
-                    initialBalanceOpen = true
-                }
-            } else {
-                SettingsRow(Icons.Outlined.Check, "Saldo inicial configurado", "Em ${displayDate(setup.configuredDate)}")
-            }
+            SettingsRow(ReportsIcon, "Relatórios", "Gráficos, comparações e análises", onClick = onReports)
+            SettingsDivider()
+            SettingsRow(Icons.Outlined.Check, "Crédito e fechamentos", "Mesada e fechamentos mensais", onClick = onCredit)
+            SettingsDivider()
+            SettingsRow(Icons.Outlined.Create, "Configurações financeiras", "Saldo inicial e correção de valores", onClick = onFinanceSettings)
+            SettingsDivider()
+            SettingsRow(Icons.Outlined.Refresh, "Câmbio", "Cotações PTAX e conversor", onClick = onCurrency)
+        }
+        SettingsGroup("Banco") {
+            SettingsRow(Icons.AutoMirrored.Outlined.List, "Importar extrato", "Nubank e outros, em OFX ou CSV", onClick = onBank)
         }
         SettingsGroup("Aparência") {
             val options = listOf("SYSTEM" to "Sistema", "LIGHT" to "Claro", "DARK" to "Escuro")
@@ -187,61 +200,21 @@ internal fun MoreScreen(
             },
         )
     }
-    if (initialBalanceOpen) {
-        InitialBalanceSheet(
-            busy = busy,
-            onDismiss = { initialBalanceOpen = false },
-            onSave = { cents, date, close ->
-                perform({ repository.configureInitialDebit(cents, date) }, {
-                    close()
-                    notify("Saldo inicial salvo.")
-                })
-            },
-        )
-    }
 }
 
-@Composable
-private fun InitialBalanceSheet(
-    busy: Boolean,
-    onDismiss: () -> Unit,
-    onSave: (Long, LocalDate, close: () -> Unit) -> Unit,
-) {
-    var amount by rememberSaveable { mutableStateOf("") }
-    var date by rememberSaveable { mutableStateOf(LocalDate.now().toString()) }
-    var error by remember { mutableStateOf<String?>(null) }
-    FormSheet(
-        title = "Saldo inicial do débito",
-        confirmLabel = "Configurar",
-        busy = busy,
-        onDismiss = onDismiss,
-        onConfirm = { close ->
-            try {
-                val cents = parseCents(amount)
-                val parsed = LocalDate.parse(date)
-                error = null
-                onSave(cents, parsed, close)
-            } catch (e: Exception) {
-                error = e.message ?: "Confira os dados informados."
-            }
-        },
-    ) {
-        Text(
-            "O valor será somado às movimentações existentes. Se já registrou seu saldo inicial como entrada, não o informe novamente.",
-            style = MaterialTheme.typography.bodySmall,
-        )
-        OutlinedTextField(
-            amount, { amount = it },
-            label = { Text("Valor em reais, inclusive zero") },
-            prefix = { Text("R$ ") },
-            modifier = Modifier.fillMaxWidth(),
-            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-            singleLine = true,
-        )
-        DateField("Data", date, { date = it })
-        FormError(error)
+private val ReportsIcon = ImageVector.Builder(
+    name = "Reports", defaultWidth = 24.dp, defaultHeight = 24.dp,
+    viewportWidth = 24f, viewportHeight = 24f,
+).apply {
+    path(stroke = SolidColor(Color.Black), strokeLineWidth = 2f, strokeLineCap = StrokeCap.Round) {
+        moveTo(6f, 19f)
+        lineTo(6f, 12f)
+        moveTo(12f, 19f)
+        lineTo(12f, 5f)
+        moveTo(18f, 19f)
+        lineTo(18f, 9f)
     }
-}
+}.build()
 
 @Composable
 internal fun PurchasesScreen() {
@@ -293,6 +266,7 @@ internal fun CreditScreen(
     busy: Boolean,
     perform: Perform,
     notify: (String) -> Unit,
+    backLabel: String,
     onBack: () -> Unit,
 ) {
     var monthText by rememberSaveable { mutableStateOf(YearMonth.now().toString()) }
@@ -307,7 +281,7 @@ internal fun CreditScreen(
         TextButton(onClick = onBack) {
             Icon(Icons.AutoMirrored.Outlined.ArrowBack, contentDescription = null, modifier = Modifier.size(18.dp))
             Spacer(Modifier.width(6.dp))
-            Text("Voltar para Mais")
+            Text(backLabel)
         }
         PageTitle("Crédito e fechamentos", "Mesada e valores antecipados")
         MonthSelector(month) { monthText = it.toString() }
@@ -379,6 +353,9 @@ internal fun CreditScreen(
                             "ALLOWANCE" -> "Mesada"
                             "ADJUSTMENT" -> "Ajuste"
                             "EXTRA" -> "Extra"
+                            "CORRECTION_ALLOWANCE" -> "Correção da mesada"
+                            "CORRECTION_EXTRA" -> "Correção dos extras"
+                            "CORRECTION_DEBT" -> "Correção da dívida"
                             else -> "Dívida manual"
                         }
                         Text("$label: ${money(it.amountCents)}", style = MaterialTheme.typography.bodyMedium)

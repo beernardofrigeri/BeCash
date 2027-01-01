@@ -55,6 +55,24 @@ class BeCashUiTest {
         compose.onNode(hasText("Início") and hasClickAction()).performClick()
     }
 
+    private fun verifyFinanceSubpages() {
+        val subpages = listOf(
+            "Calendário financeiro" to "Próximos compromissos",
+            "Relatórios" to "Resumo mensal",
+            "Configurações financeiras" to "Valores iniciais e correções",
+            "Câmbio" to "Atualizar cotações",
+            "Importar extrato" to "Escolher arquivo OFX ou CSV",
+        )
+        compose.onNode(hasText("Mais") and hasClickAction()).performClick()
+        subpages.forEach { (row, content) ->
+            compose.onNodeWithText(row).performScrollTo().performClick()
+            compose.onNodeWithText(content).assertExists()
+            compose.onNodeWithText("Voltar para Mais").performScrollTo().performClick()
+            compose.onNodeWithText("Aparência").assertExists()
+        }
+        compose.onNode(hasText("Início") and hasClickAction()).performClick()
+    }
+
     @Test
     fun createsDebitEntryAndDisplaysItOnDashboard() {
         compose.waitUntil(10_000) {
@@ -67,8 +85,9 @@ class BeCashUiTest {
         compose.onNodeWithText("Cancelar").performClick()
         compose.onNode(hasText("Início") and hasClickAction()).performClick()
         verifyNavigationInLightAndDarkThemes()
+        verifyFinanceSubpages()
         compose.onNodeWithText("Ver crédito e fechamentos").performScrollTo().performClick()
-        compose.onNodeWithText("Voltar para Mais").assertExists()
+        compose.onNodeWithText("Voltar para Início").assertExists()
         compose.onNodeWithText("Movimentações").performClick()
         compose.onNodeWithText("Filtrar por período").performScrollTo().performClick()
         compose.waitUntil(10_000) {
@@ -89,6 +108,7 @@ class BeCashUiTest {
         compose.waitUntil(10_000) {
             runCatching { compose.onNodeWithText("Sistema").assertIsSelected() }.isSuccess
         }
+        compose.onNodeWithText("Configurações financeiras").performScrollTo().performClick()
         compose.onNodeWithText("Configurar saldo inicial").performScrollTo().performClick()
         compose.onNodeWithText("Valor em reais, inclusive zero").performTextInput("0")
         compose.onNodeWithText("Configurar").performClick()

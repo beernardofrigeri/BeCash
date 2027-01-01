@@ -15,4 +15,4 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "BeCash"
-include(":app")
+include(":app", ":core")

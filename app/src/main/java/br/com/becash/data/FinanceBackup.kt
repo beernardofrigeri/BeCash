@@ -1,5 +1,7 @@
 package br.com.becash.data
 
+import br.com.becash.domain.BankSource
+import br.com.becash.domain.Categories
 import br.com.becash.domain.Modality
 import br.com.becash.domain.Movement
 import br.com.becash.domain.MovementType
@@ -13,17 +15,41 @@ object FinanceBackup {
     fun encode(snapshot: FinanceSnapshot): String {
         validate(snapshot)
         return JSONObject()
-            .put("version", 2)
+            .put("version", 3)
             .put(
                 "initialSetup",
                 snapshot.initialSetup?.let {
                     JSONObject().put("id", it.id).put("token", it.token).put("configuredDate", it.configuredDate)
+                        .put("movementId", it.movementId ?: JSONObject.NULL)
                 } ?: JSONObject.NULL,
             )
             .put("movements", array(snapshot.movements) { item ->
                 JSONObject().put("id", item.id).put("type", item.type).put("modality", item.modality)
                     .put("amountCents", item.amountCents).put("description", item.description)
-                    .put("date", item.date).put("note", item.note)
+                    .put("date", item.date).put("note", item.note).put("category", item.category)
+            })
+            .put("schedules", array(snapshot.schedules) { item ->
+                JSONObject().put("id", item.id).put("title", item.title).put("type", item.type)
+                    .put("modality", item.modality).put("amountCents", item.amountCents)
+                    .put("category", item.category).put("kind", item.kind).put("startDate", item.startDate)
+                    .put("frequency", item.frequency).put("endDate", item.endDate ?: JSONObject.NULL)
+                    .put("note", item.note)
+            })
+            .put("valueCorrections", array(snapshot.corrections) { item ->
+                JSONObject().put("id", item.id).put("target", item.target).put("targetKey", item.targetKey)
+                    .put("previousCents", item.previousCents).put("newCents", item.newCents)
+                    .put("reason", item.reason).put("timestamp", item.timestamp).put("details", item.details)
+            })
+            .put("bankTransactions", array(snapshot.bankTransactions) { item ->
+                JSONObject().put("externalId", item.externalId).put("source", item.source).put("date", item.date)
+                    .put("signedCents", item.signedCents).put("description", item.description)
+                    .put("status", item.status).put("movementId", item.movementId ?: JSONObject.NULL)
+                    .put("importedAt", item.importedAt).put("batchId", item.batchId)
+            })
+            .put("importBatches", array(snapshot.importBatches) { item ->
+                JSONObject().put("id", item.id).put("timestamp", item.timestamp).put("fileName", item.fileName)
+                    .put("source", item.source).put("total", item.total).put("added", item.added)
+                    .put("duplicates", item.duplicates)
             })
             .put("goals", array(snapshot.goals) { item ->
                 JSONObject().put("id", item.id).put("name", item.name).put("description", item.description)
@@ -52,10 +78,14 @@ object FinanceBackup {
         require(text.length <= 20_000_000) { "O arquivo de backup é grande demais." }
         val root = JSONObject(text)
         val version = root.long("version")
-        require(version == 1L || version == 2L) { "Versão de backup não suportada." }
+        require(version in 1L..3L) { "Versão de backup não suportada." }
         val result = FinanceSnapshot(
             movements = root.objects("movements").map {
-                MovementEntity(it.string("id"), it.string("type"), it.string("modality"), it.long("amountCents"), it.string("description"), it.string("date"), it.string("note"))
+                MovementEntity(
+                    it.string("id"), it.string("type"), it.string("modality"), it.long("amountCents"),
+                    it.string("description"), it.string("date"), it.string("note"),
+                    if (version >= 3L) it.string("category") else "",
+                )
             },
             goals = root.objects("goals").map {
                 GoalEntity(it.string("id"), it.string("name"), it.string("description"), it.long("targetCents"), it.string("createdDate"), it.nullableString("deadline"), it.bool("completed"), it.bool("archived"))
@@ -74,8 +104,37 @@ object FinanceBackup {
             } else {
                 root.getJSONObject("initialSetup").let {
                     require(it.long("id") == 1L)
-                    InitialSetupEntity(1, it.string("token"), it.string("configuredDate"))
+                    InitialSetupEntity(
+                        1, it.string("token"), it.string("configuredDate"),
+                        if (version >= 3L) it.nullableString("movementId") else null,
+                    )
                 }
+            },
+            schedules = root.since(version, "schedules").map {
+                ScheduleEntity(
+                    it.string("id"), it.string("title"), it.string("type"), it.string("modality"),
+                    it.long("amountCents"), it.string("category"), it.string("kind"), it.string("startDate"),
+                    it.string("frequency"), it.nullableString("endDate"), it.string("note"),
+                )
+            },
+            corrections = root.since(version, "valueCorrections").map {
+                CorrectionEntity(
+                    it.string("id"), it.string("target"), it.string("targetKey"), it.long("previousCents"),
+                    it.long("newCents"), it.string("reason"), it.long("timestamp"), it.string("details"),
+                )
+            },
+            bankTransactions = root.since(version, "bankTransactions").map {
+                BankTransactionEntity(
+                    it.string("externalId"), it.string("source"), it.string("date"), it.long("signedCents"),
+                    it.string("description"), it.string("status"), it.nullableString("movementId"),
+                    it.long("importedAt"), it.string("batchId"),
+                )
+            },
+            importBatches = root.since(version, "importBatches").map {
+                ImportBatchEntity(
+                    it.string("id"), it.long("timestamp"), it.string("fileName"), it.string("source"),
+                    it.long("total").toInt(), it.long("added").toInt(), it.long("duplicates").toInt(),
+                )
             },
         )
         validate(result)
@@ -93,10 +152,12 @@ object FinanceBackup {
             validDate(it.configuredDate)
         }
         snapshot.movements.forEach {
-            require(it.description.isNotBlank())
+            require(it.description.isNotBlank() && it.category.length <= 40)
+            require(it.category != Categories.ADJUSTMENT || it.modality == Modality.DEBIT.name)
             validDate(it.date)
             Movement(MovementType.valueOf(it.type), Modality.valueOf(it.modality), it.amountCents)
         }
+        validatePlanning(snapshot)
         snapshot.goals.forEach {
             require(it.name.isNotBlank() && it.targetCents > 0)
             validDate(it.createdDate)
@@ -118,11 +179,20 @@ object FinanceBackup {
                 "ALLOWANCE" -> require(it.amountCents >= 0)
                 "ADJUSTMENT" -> require(it.amountCents != 0L)
                 "EXTRA", "DEBT" -> require(it.amountCents > 0)
+                "CORRECTION_ALLOWANCE", "CORRECTION_EXTRA", "CORRECTION_DEBT" -> require(it.amountCents != 0L)
                 else -> error("Tipo de lançamento de crédito inválido.")
             }
         }
         require(snapshot.creditEntries.filter { it.kind == "ALLOWANCE" }.groupBy { it.month }.values.all { it.size == 1 }) {
             "O backup contém mesadas duplicadas."
+        }
+        snapshot.creditEntries.groupBy { it.month }.values.forEach { entries ->
+            fun total(kind: String): Long = entries.filter { it.kind == kind || it.kind == "CORRECTION_$kind" }
+                .fold(0L) { total, entry -> Math.addExact(total, entry.amountCents) }
+            require(total("ALLOWANCE") >= 0 && total("EXTRA") >= 0 && total("DEBT") >= 0) {
+                "Correção de crédito resulta em valor negativo."
+            }
+            require(entries.none { it.kind == "CORRECTION_ALLOWANCE" } || entries.any { it.kind == "ALLOWANCE" })
         }
         val activeMonths = snapshot.creditEntries.map { it.month }.toSet() +
             snapshot.movements.filter { it.modality == Modality.CREDIT.name }.map { it.date.take(7) }
@@ -130,9 +200,10 @@ object FinanceBackup {
             val entries = snapshot.creditEntries.filter { it.month == monthText }
             fun total(kind: String): Long = entries.filter { it.kind == kind }
                 .fold(0L) { total, entry -> Math.addExact(total, entry.amountCents) }
+            fun effective(kind: String): Long = Math.addExact(total(kind), total("CORRECTION_$kind"))
             val expense = snapshot.movements.filter { it.modality == Modality.CREDIT.name && it.date.startsWith(monthText) }
                 .fold(0L) { total, movement -> Math.addExact(total, movement.amountCents) }
-            val month = CreditMonth(validMonth(monthText), total("ALLOWANCE"), total("ADJUSTMENT"), total("EXTRA"), expense, total("DEBT"))
+            val month = CreditMonth(validMonth(monthText), effective("ALLOWANCE"), total("ADJUSTMENT"), effective("EXTRA"), expense, effective("DEBT"))
             month.resultCents
             month.debtCents
         }
@@ -161,6 +232,40 @@ object FinanceBackup {
         }
     }
 
+    private fun validatePlanning(snapshot: FinanceSnapshot) {
+        requireUnique(snapshot.schedules.map { it.id })
+        requireUnique(snapshot.corrections.map { it.id })
+        requireUnique(snapshot.importBatches.map { it.id })
+        requireUnique(snapshot.bankTransactions.map { it.externalId })
+        snapshot.schedules.forEach {
+            validDate(it.startDate)
+            it.endDate?.let(::validDate)
+            require(it.category != Categories.ADJUSTMENT)
+            it.toSchedule()
+        }
+        snapshot.corrections.forEach {
+            CorrectionTarget.valueOf(it.target)
+            require(it.timestamp >= 0 && it.reason.length <= 200)
+        }
+        val movementIds = snapshot.movements.mapTo(mutableSetOf()) { it.id }
+        val linked = mutableSetOf<String>()
+        snapshot.bankTransactions.forEach {
+            validDate(it.date)
+            BankSource.valueOf(it.source)
+            require(it.signedCents != 0L && it.signedCents != Long.MIN_VALUE)
+            when (it.status) {
+                "PENDING", "IGNORED" -> require(it.movementId == null)
+                "IMPORTED", "LINKED" -> require(
+                    it.movementId != null && it.movementId in movementIds && linked.add(it.movementId),
+                ) { "Item de extrato vinculado a uma movimentação inexistente." }
+                else -> error("Situação de extrato inválida.")
+            }
+        }
+        snapshot.importBatches.forEach {
+            require(it.timestamp >= 0 && it.total >= 0 && it.added >= 0 && it.duplicates >= 0)
+        }
+    }
+
     private fun validDate(value: String) {
         require(value.matches(Regex("""\d{4}-\d{2}-\d{2}""")) && LocalDate.parse(value).toString() == value)
     }
@@ -178,6 +283,9 @@ object FinanceBackup {
 
     private fun <T> array(items: List<T>, encode: (T) -> JSONObject): JSONArray =
         JSONArray().also { result -> items.forEach { result.put(encode(it)) } }
+
+    private fun JSONObject.since(version: Long, key: String): List<JSONObject> =
+        if (version >= 3L) objects(key) else emptyList()
 
     private fun JSONObject.objects(key: String): List<JSONObject> {
         val array = getJSONArray(key)

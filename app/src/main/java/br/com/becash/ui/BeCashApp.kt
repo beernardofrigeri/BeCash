@@ -54,19 +54,22 @@ import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.launch
 
-private enum class Screen(val section: Section) {
+private enum class Screen(val section: Section, val subpage: Boolean = false) {
     HOME(Section.HOME),
     MOVEMENTS(Section.MOVEMENTS),
     GOALS(Section.GOALS),
     PURCHASES(Section.PURCHASES),
     MORE(Section.MORE),
-    CREDIT(Section.MORE),
+    CREDIT(Section.MORE, subpage = true),
+    CALENDAR(Section.MORE, subpage = true),
+    REPORTS(Section.MORE, subpage = true),
+    SETTINGS(Section.MORE, subpage = true),
+    BANK(Section.MORE, subpage = true),
+    CURRENCY(Section.MORE, subpage = true),
     ;
 
-    val parent: Screen get() = if (this == CREDIT) MORE else HOME
-
     companion object {
-        fun root(section: Section) = entries.first { it.section == section }
+        fun root(section: Section) = entries.first { !it.subpage && it.section == section }
     }
 }
 
@@ -99,6 +102,13 @@ fun BeCashApp(repository: FinanceRepository, settings: AppearanceSettings) {
 @Composable
 private fun BeCashContent(repository: FinanceRepository, settings: AppearanceSettings, theme: String) {
     var screen by rememberSaveable { mutableStateOf(Screen.HOME) }
+    // Aba de onde a subpágina foi aberta; define o destino do "voltar".
+    var origin by rememberSaveable { mutableStateOf(Screen.HOME) }
+    val navigate: (Screen) -> Unit = { target ->
+        if (target.subpage && !screen.subpage) origin = screen
+        screen = target
+    }
+    val parent = if (screen.subpage) origin else Screen.HOME
     var quickAddRequest by remember { mutableIntStateOf(0) }
     var introPlayed by rememberSaveable { mutableStateOf(false) }
     val snapshot by repository.snapshot.collectAsState(initial = null)
@@ -136,7 +146,7 @@ private fun BeCashContent(repository: FinanceRepository, settings: AppearanceSet
     LaunchedEffect(screen) { transitionState.animateTo(screen) }
     // O gesto de voltar do Android arrasta a transição junto com o dedo.
     PredictiveBackHandler(enabled = screen != Screen.HOME) { progress ->
-        val previous = screen.parent
+        val previous = parent
         try {
             progress.collect { transitionState.seekTo(it.progress.coerceIn(0f, 1f), previous) }
             screen = previous
@@ -156,7 +166,7 @@ private fun BeCashContent(repository: FinanceRepository, settings: AppearanceSet
         },
         bottomBar = {
             BeCashNavigation(
-                section = screen.section,
+                section = if (screen.subpage) origin.section else screen.section,
                 onSelect = { selected ->
                     if (screen == Screen.root(selected)) scrollToTop.tryEmit(Unit) else screen = Screen.root(selected)
                 },
@@ -172,7 +182,7 @@ private fun BeCashContent(repository: FinanceRepository, settings: AppearanceSet
         transition.AnimatedContent(
             transitionSpec = {
                 val direction = if (targetState.ordinal > initialState.ordinal) 1 else -1
-                val distance = if (targetState == Screen.CREDIT || initialState == Screen.CREDIT) 4 else 10
+                val distance = if (targetState.subpage || initialState.subpage) 4 else 10
                 (fadeIn(tween(220, delayMillis = 70)) +
                     slideInHorizontally(tween(360, easing = emphasized)) { direction * it / distance })
                     .togetherWith(
@@ -212,7 +222,9 @@ private fun BeCashContent(repository: FinanceRepository, settings: AppearanceSet
                         onQuickAddConsumed = { quickAddRequest = 0 },
                         playIntro = !introPlayed,
                         onIntroPlayed = { introPlayed = true },
-                        navigate = { screen = it },
+                        navigate = navigate,
+                        backLabel = "Voltar para ${origin.section.title}",
+                        onBack = { screen = origin },
                         onError = { errorMessage = it },
                     )
                 }
@@ -245,6 +257,8 @@ private fun ScreenContent(
     playIntro: Boolean,
     onIntroPlayed: () -> Unit,
     navigate: (Screen) -> Unit,
+    backLabel: String,
+    onBack: () -> Unit,
     onError: (String) -> Unit,
 ) {
     when (screen) {
@@ -256,7 +270,9 @@ private fun ScreenContent(
             onCredit = { navigate(Screen.CREDIT) },
             onMovements = { navigate(Screen.MOVEMENTS) },
             onGoals = { navigate(Screen.GOALS) },
-            onSetup = { navigate(Screen.MORE) },
+            onSetup = { navigate(Screen.SETTINGS) },
+            onCalendar = { navigate(Screen.CALENDAR) },
+            onReports = { navigate(Screen.REPORTS) },
         )
         Screen.MOVEMENTS -> MovementsScreen(
             snapshot, repository, busy, perform, notify,
@@ -270,11 +286,21 @@ private fun ScreenContent(
             snapshot, repository, settings, theme, busy, perform, notify,
             scrollToTop = scrollToTop,
             onCredit = { navigate(Screen.CREDIT) },
+            onCalendar = { navigate(Screen.CALENDAR) },
+            onReports = { navigate(Screen.REPORTS) },
+            onFinanceSettings = { navigate(Screen.SETTINGS) },
+            onBank = { navigate(Screen.BANK) },
+            onCurrency = { navigate(Screen.CURRENCY) },
             onError = onError,
         )
-        Screen.CREDIT -> CreditScreen(
-            snapshot, repository, busy, perform, notify,
-            onBack = { navigate(Screen.MORE) },
+        Screen.CREDIT -> CreditScreen(snapshot, repository, busy, perform, notify, backLabel, onBack)
+        Screen.CALENDAR -> CalendarScreen(snapshot, repository, busy, perform, notify, backLabel, onBack)
+        Screen.REPORTS -> ReportsScreen(snapshot, backLabel, onBack)
+        Screen.SETTINGS -> FinanceSettingsScreen(
+            snapshot, repository, busy, perform, notify, backLabel, onBack,
+            onCredit = { navigate(Screen.CREDIT) },
         )
+        Screen.BANK -> BankScreen(snapshot, repository, busy, perform, notify, backLabel, onBack, onError)
+        Screen.CURRENCY -> CurrencyScreen(repository, busy, perform, notify, backLabel, onBack)
     }
 }
